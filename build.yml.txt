@@ -1,0 +1,185 @@
+name: TWRP b6q (tela externa)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Liberar espaço em disco
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 4096
+          swap-size-mb: 8192
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Instalar dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev \
+            libc6-dev-i386 x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev \
+            libxml2-utils xsltproc unzip fontconfig python3 python-is-python3 rsync
+          mkdir -p ~/bin
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+          git config --global user.name "builder"
+          git config --global user.email "builder@example.com"
+
+      - name: Baixar código do TWRP 12.1
+        run: |
+          mkdir -p twrp && cd twrp
+          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-12.1
+          repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+
+      - name: Baixar árvore do Flip 6 (b6q)
+        run: |
+          cd twrp
+          git clone --depth=1 https://gitlab.com/archer37-th/android_device_samsung_b6q.git device/samsung/b6q
+          git clone --depth=1 -b android-12.1 https://github.com/TeamWin/android_device_qcom_twrp-common.git device/qcom/twrp-common
+
+      - name: Adicionar troca de tela pelo Hall sensor
+        run: |
+          cd twrp/device/samsung/b6q
+          mkdir -p recovery/root/system/bin
+          cat > recovery/root/system/bin/flip_watch.sh <<'EOF'
+          #!/system/bin/sh
+          # Alterna o TWRP entre tela interna (DSI-1) e externa (DSI-2) pelo SW_LID do sensor "flip"
+          LOG=/tmp/flip_watch.log
+          log() { echo "$(date +%T) $*" >> $LOG; }
+
+          find_dev() {
+            for d in /sys/class/input/event*; do
+              [ "$(cat $d/device/name 2>/dev/null)" = "$1" ] && echo "/dev/input/${d##*/}" && return
+            done
+          }
+
+          busy() {
+            ps -A 2>/dev/null | grep -qE 'update-binary|update_binary|updater|mke2fs|make_f2fs|sgdisk'
+          }
+
+          apply() {
+            if [ "$1" = 1 ]; then
+              setprop twrp.display.dsi 2
+              for b in /sys/class/backlight/panel1-backlight/brightness; do [ -e $b ] && echo 255 > $b; done
+            else
+              setprop twrp.display.dsi 1
+            fi
+          }
+
+          DEV=""
+          while [ -z "$DEV" ]; do DEV=$(find_dev flip); [ -z "$DEV" ] && sleep 1; done
+          log "sensor flip em $DEV"
+
+          apply 0
+          STATE=0
+
+          while true; do
+            # struct input_event arm64 = 24 bytes -> 12 palavras u16: [9]=type [10]=code [11]=value
+            set -- $(dd if="$DEV" bs=24 count=1 2>/dev/null | od -An -v -tu2)
+            [ "$9" = 5 ] && [ "${10}" = 0 ] || continue
+            NEW=${11}
+            [ "$NEW" = "$STATE" ] && continue
+            sleep 1
+            while busy; do sleep 2; done
+            STATE=$NEW
+            apply "$STATE"
+            log "SW_LID=$STATE -> dsi=$(getprop twrp.display.dsi), reiniciando TWRP"
+            setprop ctl.restart recovery
+          done
+          EOF
+          cat > recovery/root/init.recovery.flip.rc <<'EOF'
+          service flipwatch /system/bin/sh /system/bin/flip_watch.sh
+              user root
+              group root
+              seclabel u:r:recovery:s0
+              disabled
+
+          on boot
+              start flipwatch
+          EOF
+          echo "" >> recovery/root/init.recovery.qcom.rc
+          echo "import /init.recovery.flip.rc" >> recovery/root/init.recovery.qcom.rc
+          sed -i 's/^TW_DEVICE_VERSION :=.*/TW_DEVICE_VERSION := flip_cover/' BoardConfig.mk
+
+      - name: Patch de vídeo (escolher DSI-1 ou DSI-2)
+        run: |
+          cd twrp/bootable/recovery
+          python3 - <<'EOF'
+          p = "minuitwrp/graphics_drm.cpp"
+          s = open(p).read()
+          if "android-base/properties.h" not in s:
+              s = s.replace('#include <string>', '#include <string>\n#include <android-base/properties.h>', 1)
+          sig = "static drmModeConnector *find_main_monitor(int fd, drmModeRes *resources,\n        uint32_t *mode_index) {"
+          assert sig in s, "assinatura de find_main_monitor nao encontrada"
+          block = '''
+              /* Flip6: escolher painel pelo prop twrp.display.dsi (1 = interna, 2 = externa) */
+              {
+                  int want = android::base::GetIntProperty("twrp.display.dsi", 0);
+                  if (want > 0) {
+                      for (int k = 0; k < resources->count_connectors; k++) {
+                          drmModeConnector* c = drmModeGetConnector(fd, resources->connectors[k]);
+                          if (!c) continue;
+                          if (c->connector_type == DRM_MODE_CONNECTOR_DSI &&
+                                  (int)c->connector_type_id == want &&
+                                  c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) {
+                              *mode_index = 0;
+                              for (int m = 0; m < c->count_modes; m++) {
+                                  if (c->modes[m].type & DRM_MODE_TYPE_PREFERRED) { *mode_index = m; break; }
+                              }
+                              printf("Flip6: usando DSI-%d\\n", want);
+                              return c;
+                          }
+                          drmModeFreeConnector(c);
+                      }
+                  }
+              }
+          '''
+          s = s.replace(sig, sig + block, 1)
+          open(p, "w").write(s)
+          print("patch aplicado")
+          EOF
+          grep -n "Flip6" minuitwrp/graphics_drm.cpp
+
+      - name: Compilar recovery
+        run: |
+          cd twrp
+          export ALLOW_MISSING_DEPENDENCIES=true
+          source build/envsetup.sh
+          lunch twrp_b6q-eng
+          mka recoveryimage -j$(nproc --all)
+
+      - name: Empacotar (Odin .tar e ZIP flasheável)
+        run: |
+          mkdir -p out_files && cd out_files
+          cp ../twrp/out/target/product/b6q/recovery.img .
+          tar -cvf TWRP_b6q_flip_cover_odin.tar recovery.img
+          mkdir -p META-INF/com/google/android
+          echo "#TWRP" > META-INF/com/google/android/updater-script
+          cat > META-INF/com/google/android/update-binary <<'EOF'
+          #!/sbin/sh
+          OUTFD=$2; ZIP=$3
+          ui_print() { echo "ui_print $1" > /proc/self/fd/$OUTFD; echo "ui_print" > /proc/self/fd/$OUTFD; }
+          REC=/dev/block/by-name/recovery
+          ui_print "TWRP Flip6 - tela externa"
+          mkdir -p /sdcard/TWRP_backup
+          dd if=$REC of=/sdcard/TWRP_backup/recovery_$(date +%Y%m%d_%H%M%S).img 2>/dev/null && ui_print "Backup salvo em /sdcard/TWRP_backup"
+          unzip -p "$ZIP" recovery.img > /tmp/rec.img || { ui_print "Erro ao extrair"; exit 1; }
+          dd if=/tmp/rec.img of=$REC bs=4M && ui_print "Recovery gravada. Reinicie no recovery." || { ui_print "Falha ao gravar"; exit 1; }
+          exit 0
+          EOF
+          zip -r TWRP_b6q_flip_cover.zip recovery.img META-INF
+
+      - name: Enviar arquivos
+        uses: actions/upload-artifact@v4
+        with:
+          name: TWRP_b6q_flip_cover
+          path: |
+            out_files/TWRP_b6q_flip_cover_odin.tar
+            out_files/TWRP_b6q_flip_cover.zip
